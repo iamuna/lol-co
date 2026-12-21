@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+# Recorded matches and logs are personal: never commit them
+games/
+*.partial
+*.log
+test-games/
