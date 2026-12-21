@@ -160,10 +160,10 @@ class ReviewTest(unittest.TestCase):
     def test_model_wording_is_used(self):
         def model(prompt, system="", in_game=False, max_tokens=300, timeout=120):
             self.assertFalse(in_game)
-            return "<think>hm</think>\n" + echo(prompt).replace("You died", "Sadly you died", 1)
+            return "<think>hm</think>\n" + echo(prompt).replace("You finished", "Sadly you finished", 1)
         out = review.build(self.bad_game(), self.folder, model)
         self.assertEqual((out["source"], out["fallback_reason"]), ("model", ""))
-        self.assertIn("Sadly you died", out["spoken"])
+        self.assertIn("Sadly you finished", out["spoken"])
         self.check_spoken(out["spoken"])
 
     def test_bad_model_output_falls_back(self):

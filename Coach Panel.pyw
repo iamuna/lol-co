@@ -19,7 +19,7 @@ class Panel:
         self.proc, self.lines, self.stopping, self.kill_job = None, queue.Queue(), False, None
         root.title("League Coach")
         root.configure(bg=BG)
-        root.geometry("460x400")
+        root.geometry("460x440")
         root.minsize(380, 320)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -31,6 +31,10 @@ class Panel:
         self.start_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
         self.stop_btn = self.button(row, "Stop", self.stop)
         self.stop_btn.pack(side="left", expand=True, fill="x", padx=(6, 0))
+        self.review_btn = tk.Button(root, text="Open last review", command=self.open_review, bg=CARD, fg=TEXT,
+                                    activebackground=OFF, activeforeground=TEXT, font=("Segoe UI", 10),
+                                    relief="flat", bd=0, pady=6)
+        self.review_btn.pack(fill="x", padx=18, pady=(10, 0))
         tk.Label(root, text="Activity", bg=BG, fg=DIM, font=("Segoe UI", 10), anchor="w").pack(
             fill="x", padx=18, pady=(16, 4))
         self.box = tk.Text(root, bg=CARD, fg=TEXT, font=("Segoe UI", 10), wrap="word", relief="flat",
@@ -50,6 +54,13 @@ class Panel:
         self.start_btn.config(state="disabled" if running else "normal", bg=OFF if running else GREEN)
         can_stop = running and not self.stopping
         self.stop_btn.config(state="normal" if can_stop else "disabled", bg=RED if can_stop else OFF)
+
+    def open_review(self):
+        reviews = sorted((ROOT / "games").glob("game_*.md"))
+        if reviews:
+            subprocess.Popen(["notepad.exe", str(reviews[-1])])
+        else:
+            self.write("No review yet. Finish a match with the coach running first.")
 
     def write(self, line):
         self.box.config(state="normal")

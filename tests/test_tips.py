@@ -105,7 +105,7 @@ class Modes(unittest.TestCase):
                 for p in s["allPlayers"]:
                     p["level"] += 2
                 return s
-            got = play(0, 1300, make)
+            got = [g for g in play(0, 1300, make) if g[1].key.startswith(("spawn", "farm", "vision", "control"))]
             self.assertEqual(spawns(got), [(658, "Baron"), (838, "Elder Dragon")])
             self.assertEqual(len(got), 2)
 

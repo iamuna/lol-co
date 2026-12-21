@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from . import gamedata
 from .recorder import MIN_GAME, load_game
 
 MAX_GAP = 30.0             # samples further apart than this leave a hole in the data
@@ -148,6 +149,44 @@ def _before_objective(when: float, objectives: list) -> dict | None:
     return None
 
 
+def _duels(kills: list, events: list, opponent: str) -> dict:
+    """Who killed the player, how often alone, and the score against the lane opponent."""
+    by: dict = {}
+    for event in kills:
+        name = event.get("KillerName")
+        if name in gamedata._CHAMPIONS:
+            entry = by.setdefault(name, {"kills": 0, "solo": 0})
+            entry["kills"] += 1
+            entry["solo"] += not event.get("Assisters")
+    types = [gamedata.damage(n) for n, e in by.items() for _ in range(e["kills"])]
+    won = sum(e.get("EventName") == "ChampionKill" and e.get("KillerIsMe") is True
+              and e.get("VictimName") == opponent for e in events) if opponent else 0
+    return {"killers": by, "types": {k: types.count(k) for k in ("magic", "physical", "mixed")},
+            "lane_kills": won, "lane_deaths": by.get(opponent, {}).get("kills", 0)}
+
+
+def _tempo(events: list, objectives: list) -> dict:
+    """What the player's side took soon after the player's kills, and objectives joined."""
+    mine = sorted(e["EventTime"] for e in events if e.get("EventName") == "ChampionKill"
+                  and e.get("EventTime") is not None and (e.get("KillerIsMe") or e.get("AssistedByMe")))
+    fights: list = []
+    for t in mine:                      # kills close together are one fight
+        if fights and t - fights[-1] <= 30:
+            fights[-1] = t
+        else:
+            fights.append(t)
+    used = sum(any(o["by"] == "mine" and 0 <= o["time"] - t <= 60 for o in objectives) for t in fights)
+
+    def credited(kinds):
+        chosen = [e for e in events if e.get("EventName") in kinds]
+        return sum(bool(e.get("KillerIsMe") or e.get("AssistedByMe")) for e in chosen)
+    big = ("DragonKill", "BaronKill", "HeraldKill")
+    return {"fights": len(fights), "converted": used,
+            "big_team": sum(o["by"] == "mine" and o["kind"] in [MAJOR[b] for b in big] for o in objectives),
+            "big_joined": credited(big), "turrets_joined": credited(("TurretKilled",)),
+            "turrets_team": sum(o["by"] == "mine" and o["kind"] == "turret" for o in objectives)}
+
+
 def _phase(t: float) -> str:
     return "early" if t < EARLY_END else "mid" if t < MID_END else "late"
 
@@ -241,6 +280,11 @@ def facts(game: dict) -> dict:
         "vision": {"score": ward, "per_min": per_min(ward, 2)},
         "objectives": tally if events else None,
         "deaths_before_objective": exposed,
+        "duels": _duels(kills, events, game["opponent"] if lane else "") if timed else None,
+        "tempo": _tempo(events, objectives) if rift and events else None,
+        "items": last.get("items") if rift else None,
+        "enemies": [r.split(":", 1)[1] for r in game["roster"]
+                    if ":" in r and game["team"] and not r.startswith(game["team"] + ":")],
         "sampled_share": round(_coverage(samples, 0, duration), 2),
     }
 
@@ -320,15 +364,15 @@ def _check_rich_deaths(f):
     known, count = f["gold"]["at_death"], f["deaths"]["count"]
     if not f["rift"] or count is None or (count and not known):
         return None
-    rich = [d for d in known if d["gold"] >= 1300]
+    rich = [d for d in known if d["gold"] >= 1200]
     if len(rich) < 2 and not any(d["gold"] >= 2000 for d in rich):
         return False
     worst = max(rich, key=lambda d: d["gold"])
     gold, when = worst["gold"] // 100 * 100, _say_time(worst["time"])
     text = f"You died at {when} with at least {gold} gold unspent."
     if len(rich) > 1:
-        text = (f"You died {_count(len(rich), 'time')} carrying a lot of unspent gold, "
-                f"with at least {gold} gold at {when}.")
+        least = min(d["gold"] for d in rich) // 100 * 100
+        text = f"{_share(len(rich), count).capitalize()} came with at least {least} gold unspent."
     return _finding("gold", 3 + len(rich) + (gold >= 2000), text, _SPEND)
 
 
@@ -422,7 +466,76 @@ def _check_participation(f):
                     "you can reach in time")
 
 
+def _share(part: int, count: int) -> str:
+    """'four of your six deaths', or 'all six of your deaths'."""
+    if part >= count:
+        return f"all {_words(count)} of your deaths"
+    return f"{_words(part)} of your {_count(count, 'death')}"
+
+
+def _check_nemesis(f):
+    if not f["rift"] or f["duels"] is None:
+        return None
+    killers, count = f["duels"]["killers"], f["deaths"]["count"]
+    if not killers:
+        return False
+    name, entry = max(killers.items(), key=lambda pair: pair[1]["kills"])
+    if entry["kills"] < 3 or entry["kills"] * 2 < count:
+        return False
+    solo = f", {_words(entry['solo'])} of them one against one" if entry["solo"] >= 2 else ""
+    return _finding("deaths", 5 + 1.5 * entry["kills"],
+                    f"{name} got the killing blow in {_share(entry['kills'], count)}{solo}.",
+                    "notice early which enemy keeps beating you, and fight them only with an ally "
+                    "close by or right after they waste a key ability")
+
+
+def _check_build(f):
+    """Dying to one damage type without an item against it."""
+    if not f["rift"] or f["duels"] is None or not f["items"] or f["duration"] < 720 \
+            or not gamedata.is_frontline(f["champion"]):
+        return None
+    types, total = f["duels"]["types"], sum(e["kills"] for e in f["duels"]["killers"].values())
+    if total < 4:
+        return False
+    for kind, defence in (("magic", "magic resist"), ("physical", "armor")):
+        if types[kind] >= 0.75 * total and not gamedata.resists(f["items"], kind):
+            return _finding("build", 6 + types[kind] / 2,
+                            f"{_share(types[kind], f['deaths']['count']).capitalize()} "
+                            f"came from {kind} damage champions, and you built no {defence} item beyond boots.",
+                            "when most of what kills you is one damage type, "
+                            "fit an item against it into your first three")
+    return False
+
+
+def _check_tempo(f):
+    if f["tempo"] is None or not f["role"]:
+        return None
+    fights, used = f["tempo"]["fights"], f["tempo"]["converted"]
+    if fights < 5 or used * 5 >= fights * 2:
+        return False
+    return _finding("tempo", 5 + (fights - used) / 3,
+                    f"You won {_count(fights, 'fight')}, but your team took a turret or a big objective "
+                    f"within a minute after only {_words(used)}.",
+                    "after every kill, name one thing to take before you leave: "
+                    "the wave, a turret, an objective, or a clean trip back to base")
+
+
+def _check_absent(f):
+    if f["tempo"] is None or not f["role"]:
+        return None
+    team, joined = f["tempo"]["big_team"], f["tempo"]["big_joined"]
+    if team < 3 or joined * 4 >= team:
+        return False
+    return _finding("objectives", 5 + team / 3,
+                    f"Your team took {_count(team, 'big objective')}, and you had a hand in {_words(joined) if joined else 'none'}.",
+                    "a minute before a big objective, finish your side wave and start moving toward it")
+
+
 CHECKS = {
+    "same_killer": (_check_nemesis, "dying to the same enemy again and again"),
+    "wrong_defence": (_check_build, "no item against the damage that kills you"),
+    "unused_fights": (_check_tempo, "winning fights without taking anything after"),
+    "absent_objectives": (_check_absent, "missing your team's big objectives"),
     "deaths_before_objectives": (_check_objective_deaths, "dying shortly before the enemy takes an objective"),
     "early_deaths": (_check_early_deaths, "dying more than once in the early game"),
     "death_chains": (_check_chain, "dying again soon after a death"),
@@ -714,6 +827,32 @@ def _plan(f: dict, recurring: dict) -> dict:
     return {"good": _good(f, mistakes), "mistakes": mistakes, "practice": practice}
 
 
+AREAS = (("Fights and deaths", ("same_killer", "early_deaths", "death_chains", "death_rate")),
+         ("Lane", ("behind_in_cs", "behind_in_level")),
+         ("Farm", ("low_cs", "cs_stall")),
+         ("Build", ("wrong_defence",)),
+         ("Gold", ("unspent_gold_deaths", "floating_gold")),
+         ("Turning fights into wins", ("unused_fights",)),
+         ("Objectives", ("absent_objectives", "deaths_before_objectives")),
+         ("Teamwork", ("low_participation",)),
+         ("Vision", ("low_vision",)))
+
+
+def _areas(f: dict) -> list[str]:
+    """One verdict per side of the game, so the review never hangs on a single habit."""
+    results, out = _run_checks(f), []
+    for name, keys in AREAS:
+        judged = [results[k] for k in keys if results[k] is not None]
+        found = sorted(filter(None, judged), key=lambda x: -x["weight"])
+        if found:
+            out.append(f"- **{name}: work on this.** {found[0]['text']}")
+        elif judged:
+            out.append(f"- **{name}: fine.**")
+        else:
+            out.append(f"- **{name}:** not enough data to judge.")
+    return out
+
+
 def _title(f: dict) -> str:
     return f["champion"] + (f" {ROLE_WORDS[f['role']]}" if f["lane_analysis"] else "")
 
@@ -739,6 +878,7 @@ def _written(f: dict, plan: dict, trend: dict) -> str:
     out += [f"{i}. {m['text']}" for i, m in enumerate(plan["mistakes"], 1)] or \
         ["Nothing stood out in the recorded data."]
     out += ["", "## Practise next game", "", plan["practice"][0].upper() + plan["practice"][1:] + ".", "",
+            "## Every area", "", *_areas(f), "",
             "## Numbers", "",
             f"- Kills, deaths, assists: {show(f['kills'])} / {show(f['deaths']['count'])} / {show(f['assists'])}",
             f"- Kill participation: {show(f['kill_participation'], '%')}"]
@@ -762,6 +902,18 @@ def _written(f: dict, plan: dict, trend: dict) -> str:
         over = f["gold"]["seconds_over_1500"], f["gold"]["seconds_over_2500"]
         out.append("- Time holding 1500 / 2500 gold or more: "
                    + " / ".join("not recorded" if s is None else _clock(s) for s in over))
+    if f["duels"] and f["duels"]["killers"]:
+        out.append("- Killed by: " + ", ".join(
+            f"{n} x{e['kills']}" + (f" ({e['solo']} solo)" if e["solo"] else "")
+            for n, e in sorted(f["duels"]["killers"].items(), key=lambda p: -p[1]["kills"])))
+        if f["lane_analysis"]:
+            out.append(f"- Kills between you and {f['opponent']}: "
+                       f"{f['duels']['lane_kills']} for you, {f['duels']['lane_deaths']} for them")
+    if f["tempo"]:
+        out.append(f"- Fights won: {f['tempo']['fights']}, followed by a turret or objective within "
+                   f"a minute: {f['tempo']['converted']}")
+        out.append(f"- Your part in team turrets: {f['tempo']['turrets_joined']} of {f['tempo']['turrets_team']}; "
+                   f"big objectives: {f['tempo']['big_joined']} of {f['tempo']['big_team']}")
     if f["deaths"]["list"]:
         out.append("- Deaths: " + ", ".join(
             _clock(d["time"]) + (f" ({d['gold']} gold)" if d["gold"] is not None else "")
@@ -813,6 +965,11 @@ def build(path: Path, folder: Path, generate) -> dict:
     seen = next((recurring[m["key"]] for m in plan["mistakes"] if m["key"] in recurring), None)
     remark = (f"I have now seen {seen['label']} in {_words(seen['count'])} "
               f"of the last {_words(seen['of'])} games I could judge." if seen else "")
+    spoken_families = {m["family"] for m in plan["mistakes"]}
+    also = [name.lower() for name, keys in AREAS
+            if any(r and r["family"] not in spoken_families for r in (_run_checks(f)[k] for k in keys))]
+    if also:
+        remark = f"{remark} The written review also covers {_join(also[:3])}.".strip()
     outcome = {"win": "a win in ", "loss": "a loss in "}.get(f["result"], "")
     intro = f"{_title(f)}, {outcome}{_count(f['minutes'], 'minute')}."
     return {"spoken": _assemble(intro, list(lines.values()), remark),

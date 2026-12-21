@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 
 from .live import base_name, me as find_me
+from .strategy import Strategy
 
 # --------------------------------------------------------------------------------------
 # Game rules. Checked 2026-12-21 for patch 26.24 (the 26.2 to 26.24 notes were searched and
@@ -114,9 +115,9 @@ CS_ROUNDING = 9                 # tolerance: the live count is believed to move 
 VISION_PER_MINUTE = {"TOP": 0.4, "JUNGLE": 0.6, "MIDDLE": 0.4, "BOTTOM": 0.4, "UTILITY": 1.1}
 VISION_CHECKS = (12, 20, 28)
 CHECK_WINDOW = 90
-RECALL_GOLD = ((14 * 60, 1300), (25 * 60, 1700), (math.inf, 2300))
+RECALL_GOLD = ((9 * 60, 1100), (14 * 60, 1300), (25 * 60, 1700), (math.inf, 2300))
 RECALL_ROLE = {"UTILITY": 0.7, "JUNGLE": 0.9}
-RECALL_HOLD = 20                # seconds above the threshold first
+RECALL_HOLD = 15                # seconds above the threshold first
 DEAD_GOLD = 500
 ITEM_GAP, LEVEL_GAP = 1500, 2
 NO_CONTROL_WARD = 7 * 60
@@ -200,6 +201,7 @@ class TipEngine:
         self._control_seen = None
         self._had_control = False
         self._swift = False
+        self._strategy = Strategy(Tip)
 
     # ---------------------------------------------------------------- main entry
     def update(self, snapshot):
@@ -224,6 +226,7 @@ class TipEngine:
             return []
         if mode in ("rift", "swift"):
             self._announce(new_events, mode)
+            self._pending += self._strategy.on_events(self, new_events, mode)
         self._pending = [(t, tip) for t, tip in self._pending if now - t < EVENT_FRESH]
         return self._choose([tip for _, tip in self._pending] + self._collect(mode))
 
@@ -236,6 +239,7 @@ class TipEngine:
         self.events = [e for e in _list(_dict(snapshot.get("events")).get("Events"))
                        if _num(e.get("EventTime")) is not None and isinstance(e.get("EventName"), str)]
         self.gold = _num(_dict(snapshot.get("activePlayer")).get("currentGold"))
+        self.stats = _dict(_dict(snapshot.get("activePlayer")).get("championStats"))
         self.scores = _dict(mine.get("scores"))
         self.items = _list(mine["items"]) if isinstance(mine.get("items"), list) else None
         teams = {}
@@ -360,6 +364,10 @@ class TipEngine:
                 key = f"event:{name}:{self._event_id(event)}"
                 self._pending.append((event["EventTime"], Tip(text, priority, key, 12.0)))
 
+    @staticmethod
+    def turret_owner(event):
+        return _building_team(event.get("TurretKilled"))
+
     def _soul_text(self, team, mode):
         needed = SOUL_DRAGONS if mode == "rift" else SWIFT_SOUL_DRAGONS
         count = self._dragons()[0][team]
@@ -393,6 +401,8 @@ class TipEngine:
         if mode in ("rift", "swift"):
             tips += self._recall()
             tips += self._gaps() if self.opponent_gaps else []
+        if mode in ("rift", "swift", "aram"):
+            tips += self._strategy.collect(self, mode)
         if mode == "rift":
             tips += self._farm()
             tips += self._vision()
@@ -433,15 +443,29 @@ class TipEngine:
             return
         enemy = "CHAOS" if self.team == "ORDER" else "ORDER"
         foes, allies = self._down(enemy, 8), self._down(self.team, 8)
-        if foes - self._down(self.team) >= 2 and self._ready("numbers:up", 75):
+        if foes - self._down(self.team) >= 2 and self._ready("numbers:up", 180):
             whole = foes == sum(p.get("team") == enemy for p in self.players)
             who = "The whole enemy team is" if whole else f"{NUMBERS.get(foes, 'Several')} enemies are"
             what = ("Pushing the wave is an option." if mode == "aram" else
-                    "A tower, an objective, or a reset are options.")
+                    self._advantage(mode))
             yield Tip(f"{who} down. {what}", 2, "numbers:up", 6.0)
         if allies - self._down(enemy) >= 2 and self._ready("numbers:down", 75):
             yield Tip(f"{NUMBERS.get(allies, 'Several')} allies are down. "
                       "Playing safe until they return is an option.", 2, "numbers:down", 6.0)
+
+    def _advantage(self, mode):
+        """What a numbers advantage could buy, given the clock and the player's own state."""
+        health, most = _num(self.stats.get("currentHealth")), _num(self.stats.get("maxHealth"))
+        if health and most and health < 0.35 * most:
+            return "You are low, so a safe reset is an option."
+        barons = [e["EventTime"] for e in self.events if e["EventName"] == "BaronKill"]
+        first = SWIFT_BARON_FIRST if mode == "swift" else BARON_FIRST
+        if self._now >= first and (not barons or
+                                   (mode == "rift" and self._now >= max(barons) + BARON_RESPAWN)):
+            return "Baron or a turret could be free."
+        if self.gold is not None and self.gold >= 2000:
+            return "Push the wave, then spending your gold is an option."
+        return "The nearest turret or wave is yours to take."
 
     def _full_build(self):
         return self.items is not None and sum(
