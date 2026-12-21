@@ -165,7 +165,21 @@ def _duels(kills: list, events: list, opponent: str) -> dict:
             "lane_kills": won, "lane_deaths": by.get(opponent, {}).get("kills", 0)}
 
 
-def _tempo(events: list, objectives: list) -> dict:
+def _outnumbered(deaths: list, events: list, team: str, objectives: list) -> list[dict]:
+    """Deaths that came within 20 seconds of two or more allies dying first."""
+    out = []
+    for death in deaths:
+        t = death["time"]
+        down = {e.get("VictimName") for e in events if e.get("EventName") == "ChampionKill"
+                and e.get("VictimTeam") == team and not e.get("VictimIsMe") and 0 < t - (e.get("EventTime") or t) <= 20}
+        if len(down) >= 2:
+            near = next((o["kind"] for o in objectives if o["kind"] in ("dragon", "Baron", "Rift Herald")
+                         and abs(o["time"] - t) <= 30), "")
+            out.append({"time": t, "down": len(down), "near": near})
+    return out
+
+
+def _tempo(events: list, objectives: list, team: str) -> dict:
     """What the player's side took soon after the player's kills, and objectives joined."""
     mine = sorted(e["EventTime"] for e in events if e.get("EventName") == "ChampionKill"
                   and e.get("EventTime") is not None and (e.get("KillerIsMe") or e.get("AssistedByMe")))
@@ -183,7 +197,9 @@ def _tempo(events: list, objectives: list) -> dict:
     big = ("DragonKill", "BaronKill", "HeraldKill")
     return {"fights": len(fights), "converted": used,
             "big_team": sum(o["by"] == "mine" and o["kind"] in [MAJOR[b] for b in big] for o in objectives),
-            "big_joined": credited(big), "turrets_joined": credited(("TurretKilled",)),
+            "big_joined": sum(bool(e.get("KillerIsMe") or (e.get("AssistedByMe") and e.get("KillerTeam") == team))
+                              for e in events if e.get("EventName") in big),
+            "turrets_joined": credited(("TurretKilled",)),
             "turrets_team": sum(o["by"] == "mine" and o["kind"] == "turret" for o in objectives)}
 
 
@@ -280,8 +296,12 @@ def facts(game: dict) -> dict:
         "vision": {"score": ward, "per_min": per_min(ward, 2)},
         "objectives": tally if events else None,
         "deaths_before_objective": exposed,
+        "outnumbered": _outnumbered(deaths, events, game["team"], objectives) if timed and rift else None,
+        "takedowns_at_8": sum(e.get("EventName") == "ChampionKill" and (e.get("EventTime") or 0) <= 480
+                              and bool(e.get("KillerIsMe") or e.get("AssistedByMe")) for e in events)
+        if rift and events and duration >= 480 else None,
         "duels": _duels(kills, events, game["opponent"] if lane else "") if timed else None,
-        "tempo": _tempo(events, objectives) if rift and events else None,
+        "tempo": _tempo(events, objectives, game["team"]) if rift and events else None,
         "items": last.get("items") if rift else None,
         "allies": [r.split(":", 1)[1] for r in game["roster"]
                    if game["team"] and r.startswith(game["team"] + ":")],
@@ -475,6 +495,31 @@ def _share(part: int, count: int) -> str:
     return f"{_words(part)} of your {_count(count, 'death')}"
 
 
+def _check_outnumbered(f):
+    if f["outnumbered"] is None:
+        return None
+    if not f["outnumbered"]:
+        return False
+    worst = max(f["outnumbered"], key=lambda o: (bool(o["near"]), o["down"]))
+    where = f" near the {worst['near']}" if worst["near"] else ""
+    return _finding("deaths", 7 + 1.5 * len(f["outnumbered"]),
+                    f"At {_say_time(worst['time'])} you died{where} just after {_words(worst['down'])} allies went down.",
+                    "when two allies are down, leave the fight and the objective, "
+                    "and use that time to farm or go back")
+
+
+def _check_ganks(f):
+    if f["role"] != "JUNGLE" or f["takedowns_at_8"] is None:
+        return None
+    if f["takedowns_at_8"] >= 3:
+        return False
+    n = f["takedowns_at_8"]
+    had = f"had a hand in only {_count(n, 'kill')}" if n else "were not part of a single kill"
+    return _finding("ganks", 7 - n, f"By eight minutes you {had}.",
+                    "after each clear, look for the lane that is pushed toward your side, "
+                    "and try one gank before you start the next clear")
+
+
 def _check_nemesis(f):
     if not f["rift"] or f["duels"] is None:
         return None
@@ -536,6 +581,8 @@ def _check_absent(f):
 
 
 CHECKS = {
+    "outnumbered": (_check_outnumbered, "fighting on when allies are already down"),
+    "few_early_ganks": (_check_ganks, "few early ganks"),
     "same_killer": (_check_nemesis, "dying to the same enemy again and again"),
     "wrong_defence": (_check_build, "no item against the damage that kills you"),
     "unused_fights": (_check_tempo, "winning fights without taking anything after"),
@@ -594,6 +641,10 @@ def _good(f: dict, mistakes: list) -> str:
         if mine >= enemy + 2:
             options.append((5, "objectives", f"Your team took {_count(mine, 'dragon')}, "
                                              f"and the enemy took {_words(enemy) if enemy else 'none'}."))
+    enemy_kills = f["enemy_kills"]
+    if f["rift"] and f["result"] != "win" and count and enemy_kills and enemy_kills >= 10 and count * 6 <= enemy_kills:
+        options.append((8, "share", f"Your team struggled, but only {_words(count)} of the enemy's "
+                                    f"{_words(enemy_kills)} kills were on you."))
     taken = {m["family"] for m in mistakes}
     options = [o for o in options if o[1] not in taken]
     if options:
@@ -817,6 +868,8 @@ def _phrase(points: list[tuple[str, str]], generate) -> tuple[dict | None, str]:
 def _plan(f: dict, recurring: dict) -> dict:
     ranked = [{"key": key, **finding, "weight": finding["weight"] + (1.5 if key in recurring else 0)}
               for key, finding in _run_checks(f).items() if finding]
+    if any(m["key"] == "outnumbered" for m in ranked) and any(o["near"] for o in f["outnumbered"]):
+        ranked = [m for m in ranked if m["key"] != "deaths_before_objectives"]      # the same death twice
     ranked.sort(key=lambda m: -m["weight"])
     mistakes: list = []
     for mistake in ranked:
@@ -831,7 +884,8 @@ def _plan(f: dict, recurring: dict) -> dict:
     return {"good": _good(f, mistakes), "mistakes": mistakes, "practice": practice}
 
 
-AREAS = (("Fights and deaths", ("same_killer", "early_deaths", "death_chains", "death_rate")),
+AREAS = (("Fights and deaths", ("outnumbered", "same_killer", "early_deaths", "death_chains", "death_rate")),
+         ("Ganks", ("few_early_ganks",)),
          ("Lane", ("behind_in_cs", "behind_in_level")),
          ("Farm", ("low_cs", "cs_stall")),
          ("Build", ("wrong_defence",)),
@@ -848,8 +902,8 @@ def _playbook(f: dict) -> list[str]:
     if not f["rift"] or not mine:
         return []
     out = [f"## Playing {f['champion']}" + (f" against {f['opponent']}" if theirs else ""), "",
-           f"- **Early:** {plans.lane_plan(f['champion'], f['opponent'])}", f"- **Fights:** {mine['fight']}",
-           f"- **Usual first items:** {', then '.join(mine['items'])}"]
+           f"- **Early:** {plans.role_plan(f['champion'], f['role'], f['opponent'])}", f"- **Fights:** {mine['fight']}",
+           f"- **Usual first items:** {', then '.join(plans.core_items(f['champion'], f['enemies']))}"]
     if theirs:
         out.append(f"- **To beat {f['opponent']}:** {theirs['versus']}")
     team = plans.team_strategy(f["champion"], f["allies"], f["enemies"])
@@ -860,6 +914,8 @@ def _areas(f: dict) -> list[str]:
     """One verdict per side of the game, so the review never hangs on a single habit."""
     results, out = _run_checks(f), []
     for name, keys in AREAS:
+        if (name == "Ganks") != (f["role"] == "JUNGLE") and name in ("Ganks", "Lane", "Farm"):
+            continue
         judged = [results[k] for k in keys if results[k] is not None]
         found = sorted(filter(None, judged), key=lambda x: -x["weight"])
         if found:

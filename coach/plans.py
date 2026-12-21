@@ -1,5 +1,6 @@
 """Champion plans, starting buys, next buys and team strategy, from data/champions.txt and item data."""
 import logging
+import re
 from pathlib import Path
 
 from . import gamedata
@@ -69,13 +70,50 @@ def _missing_cost(name, owned):
     return visit(name)
 
 
-def next_buy(champion, owned, gold):
-    """A short phrase for the next purchase toward the usual first two items, or ''."""
+# Items sharing a unique passive: owning one rules out the others.
+EXCLUSIVE = ({"Sunfire Aegis", "Hollow Radiance"},
+             {"Titanic Hydra", "Ravenous Hydra", "Profane Hydra", "Stridebreaker"},
+             {"Trinity Force", "Lich Bane", "Iceborn Gauntlet"})
+# Same job, other resistance: (against physical, against magic).
+SWAPS = (("Sunfire Aegis", "Hollow Radiance"), ("Thornmail", "Kaenic Rookern"), ("Frozen Heart", "Spirit Visage"))
+
+
+def core_items(champion, enemies=()):
+    """The usual first items, with tank items matched to the enemy team's damage."""
     entry = get(champion)
-    if not entry or gold is None:
+    if not entry:
+        return []
+    kinds = [gamedata.damage(e) for e in enemies]
+    items = list(entry["items"])
+    for armor, resist in SWAPS:
+        if kinds.count("magic") >= 3:
+            items = [resist if i == armor else i for i in items]
+        elif kinds.count("physical") >= 3:
+            items = [armor if i == resist else i for i in items]
+    return items
+
+
+def _own_path(owned, core):
+    """True when the inventory shows the player is building something else."""
+    known = {c.lower() for c in core} | {p.lower() for c in core for p in _parts(c)}
+    for group in EXCLUSIVE:
+        if group & set(core):
+            known |= {i.lower() for i in group} | {p.lower() for i in group for p in _parts(i)}
+    for name in owned:
+        found = gamedata.item(name)
+        if found and found["gold"] >= 800 and "Boots" not in found["tags"] and name.lower() not in known:
+            return True
+    return False
+
+
+def next_buy(champion, owned, gold, enemies=()):
+    """A short phrase for the next purchase toward the usual first two items, or ''."""
+    core = core_items(champion, enemies)
+    if not core or gold is None or _own_path(owned, core):
         return ""
     have = {o.lower() for o in owned}
-    target = next((i for i in entry["items"] if i.lower() not in have), None)
+    blocked = {i.lower() for group in EXCLUSIVE for i in group if have & {g.lower() for g in group}}
+    target = next((i for i in core if i.lower() not in have | blocked), None)
     if not target or not gamedata.item(target):
         return ""
     cost, todo = _missing_cost(target, owned)
@@ -87,7 +125,7 @@ def next_buy(champion, owned, gold):
     return f"{max(options)[1]} is a good step toward {target}."
 
 
-def start_buy(champion, role, swift):
+def start_buy(champion, role, swift, enemies=()):
     entry = get(champion)
     first = {"JUNGLE": "a jungle pet", "UTILITY": "World Atlas"}.get(role)
     if not swift:
@@ -95,7 +133,7 @@ def start_buy(champion, role, swift):
         return f"Start with {first} and a potion." if first else ""
     if not entry:
         return f"Start with {first}." if first else ""
-    target = entry["items"][0]
+    target = core_items(champion, enemies)[0]
     budget = SWIFT_START_GOLD - (450 if first else 0)
     parts = [(gamedata.item(p)["gold"], p) for p in set(_parts(target))
              if gamedata.item(p) and gamedata.item(p)["gold"] <= budget]
@@ -103,6 +141,52 @@ def start_buy(champion, role, swift):
         return f"Start with {first}." if first else ""
     part = max(parts)[1]
     return f"Start with {f'{first} and ' if first else ''}{part}, building toward {target}."
+
+
+_JUNGLE_TALK = re.compile(r"\b(?:gank|clear|camps?|invade|ganks|snowballs)\b", re.I)
+# Little or no way to dodge a gank with a dash of their own.
+IMMOBILE = {"Annie", "Aphelios", "Ashe", "Brand", "Cassiopeia", "Darius", "Garen", "Heimerdinger", "Hwei", "Illaoi",
+            "Jhin", "Jinx", "Karthus", "Kog'Maw", "Lux", "Malzahar", "Miss Fortune", "Mordekaiser", "Morgana", "Nasus",
+            "Senna", "Seraphine", "Sivir", "Sona", "Soraka", "Swain", "Syndra", "Teemo", "Twisted Fate", "Twitch",
+            "Urgot", "Varus", "Veigar", "Vel'Koz", "Viktor", "Xerath", "Zilean", "Zyra"}
+LANES = {"TOP": "top", "MIDDLE": "mid", "BOTTOM": "bot", "UTILITY": "bot"}
+
+
+def role_plan(champion, role, rival):
+    """The early plan, replaced by a general one when it was written for the other kind of role."""
+    entry = get(champion)
+    if not entry:
+        return ""
+    jungle_text, styles = bool(_JUNGLE_TALK.search(entry["plan"])), entry["styles"]
+    if role == "JUNGLE" and not jungle_text:
+        if "D" in styles:
+            return "You are strong early, so finish one clear, then gank the lane that is pushed toward your side."
+        if "E" in styles:
+            return ("Clear to your ultimate, and gank on the way when a lane is pushed toward your side. "
+                    "After six, every ultimate should start a gank or an objective.")
+        return "Clear on repeat, gank only when a lane is pushed toward your side, and be early to each dragon."
+    if role in ("TOP", "MIDDLE", "BOTTOM") and jungle_text:
+        if "D" in styles:
+            return "You are strong early, so trade when your abilities are ready and theirs are not."
+        return "Farm safely first, then trade when their main ability is on cooldown."
+    return lane_plan(champion, rival)
+
+
+def gank_idea(ours, theirs):
+    """Easiest lane to gank, from {position: champion} maps."""
+    best = None
+    for position, enemy in theirs.items():
+        if position not in LANES or enemy not in IMMOBILE:
+            continue
+        ally = ours.get(position, "")
+        styles = (get(ally) or {"styles": ""})["styles"]
+        score = 2 * ("E" in styles) + ("K" in styles) + ("D" in styles)
+        if best is None or score > best[0]:
+            best = (score, enemy, LANES[position], ally)
+    if not best:
+        return ""
+    _, enemy, lane, ally = best
+    return f"{enemy} has no dash, so {lane} is a good lane to gank" + (f" with {ally}." if ally else ".")
 
 
 def lane_plan(champion, rival):

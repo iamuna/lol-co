@@ -450,13 +450,14 @@ class TipEngine:
             what = ("Pushing the wave is an option." if mode == "aram" else
                     self._advantage(mode))
             yield Tip(f"{who} down. {what}", 2, "numbers:up", 6.0)
-        if allies - self._down(enemy) >= 2 and self._ready("numbers:down", 75):
+        if allies - self._down(enemy) >= 2 and self._ready("numbers:down", 75 if mode == "aram" else 40):
             yield Tip(f"{NUMBERS.get(allies, 'Several')} allies are down. "
-                      "Playing safe until they return is an option.", 2, "numbers:down", 6.0)
+                      f"{'Wait for them to return.' if mode == 'aram' else 'Even a dragon is not worth that fight. Farm safely or recall until they return.'}", 2 if mode == "aram" else 1, "numbers:down", 6.0)
 
     def _next_buy(self):
         owned = [str(i.get("displayName") or "") for i in self.items or []]
-        return plans.next_buy(str(self.mine.get("championName") or ""), owned, self.gold)
+        enemies = [str(p.get("championName") or "") for p in self.players if p.get("team") != self.team]
+        return plans.next_buy(str(self.mine.get("championName") or ""), owned, self.gold, enemies)
 
     def _advantage(self, mode):
         """What a numbers advantage could buy, given the clock and the player's own state."""

@@ -37,6 +37,26 @@ class PlanTests(unittest.TestCase):
         self.assertIn("World Atlas", plans.start_buy("Lux", "UTILITY", False))
         self.assertIn("Doran's Ring", plans.start_buy("Lux", "MIDDLE", False))
 
+    def test_junglers_get_a_jungle_plan(self):
+        for name in plans.PLANS:
+            self.assertTrue(plans._JUNGLE_TALK.search(plans.role_plan(name, "JUNGLE", "")) or "gank" in
+                            plans.role_plan(name, "JUNGLE", ""), name)
+            self.assertNotRegex(plans.role_plan(name, "TOP", ""), r"(?i)\b(gank|camps?|clear)\b")
+        self.assertEqual(set(plans.IMMOBILE) - set(plans.PLANS), set())
+
+    def test_gank_idea(self):
+        self.assertIn("Lux has no dash, so bot", plans.gank_idea({"UTILITY": "Swain"}, {"UTILITY": "Lux", "TOP": "Renekton"}))
+        self.assertEqual(plans.gank_idea({}, {"TOP": "Renekton"}), "")
+
+    def test_tank_items_follow_enemy_damage(self):
+        magic = ["Lux", "Sylas", "Nunu & Willump", "Renekton", "Tristana"]
+        self.assertEqual(plans.core_items("Malphite", magic)[0], "Hollow Radiance")
+        self.assertEqual(plans.core_items("Malphite", ["Zed", "Jinx", "Darius"])[0], "Sunfire Aegis")
+
+    def test_next_buy_respects_what_was_built(self):
+        self.assertNotIn("Sunfire", plans.next_buy("Malphite", ["Hollow Radiance"], 1300))
+        self.assertEqual(plans.next_buy("Malphite", ["Hollow Radiance", "Blasting Wand"], 1300), "")
+
     def test_next_buy(self):
         blade = "Blade of The Ruined King"
         full = gamedata.item(blade)["gold"]

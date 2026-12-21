@@ -157,6 +157,15 @@ class ReviewTest(unittest.TestCase):
             self.assertEqual(out["plan"]["mistakes"], [])
             self.assertIn("No clear mistake", out["spoken"])
 
+    def test_outnumbered_death_is_noticed_once(self):
+        def kill(t, victim, **extra):
+            return {"EventName": "ChampionKill", "EventTime": t, "VictimName": victim, "VictimTeam": "ORDER", **extra}
+        events = [kill(353, "Teemo"), kill(353, "Locke"), kill(370, "Malphite", VictimIsMe=True)]
+        dragon = [{"time": 378, "kind": "dragon", "by": "enemy"}]
+        self.assertEqual(review._outnumbered([{"time": 370}], events, "ORDER", dragon),
+                         [{"time": 370, "down": 2, "near": "dragon"}])
+        self.assertEqual(review._outnumbered([{"time": 400}], events, "ORDER", dragon), [])
+
     def test_model_wording_is_used(self):
         def model(prompt, system="", in_game=False, max_tokens=300, timeout=120):
             self.assertFalse(in_game)

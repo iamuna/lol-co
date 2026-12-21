@@ -10,7 +10,7 @@ from .live import base_name
 
 PLAN_UNTIL = 420
 ROLE_WORDS = {"TOP": "top", "JUNGLE": "jungle", "MIDDLE": "mid", "BOTTOM": "bot", "UTILITY": "support"}
-FED_ALLY, FED_ENEMY = (5, 4), (6, 3)        # kills, kills minus deaths
+FED_ALLY, FED_ENEMY = (5, 4), (4, 3)        # kills, kills minus deaths
 NO_ULT_AT_SIX = {"Elise", "Jayce", "Karma", "Nidalee", "Udyr"}
 STATE_CHECKS = (8, 13, 18, 24, 30)          # minutes
 COUNT = {2: "twice", 3: "three times", 4: "four times", 5: "five times"}
@@ -65,8 +65,9 @@ class Strategy:
             if killer == me and victim != me and mode in ("rift", "swift") and not engine.dead \
                     and engine._ready("won", 100):
                 gold = engine.gold or 0
-                follow = ("Shove the wave, then a recall locks in the lead." if gold >= 900 else
-                          "Turn it into something: the wave, turret damage, or a deeper ward.")
+                follow = (("Take what is free nearby, then recall and spend your gold." if engine.role == "JUNGLE"
+                           else "Shove the wave, then a recall locks in the lead.") if gold >= 900 else
+                          "Turn it into something: the wave, turret damage, an objective, or a deeper ward.")
                 out.append((event["EventTime"], self.tip(f"Good kill. {follow}", 2, "won", 9.0)))
             elif victim == me:
                 name, times = next(iter(self._killers(engine).most_common(1)), ("", 0))
@@ -96,6 +97,8 @@ class Strategy:
         if rift:
             yield from self._fights(engine, mode)
             yield from self._ultimate(engine)
+            yield from self._swing(engine)
+            yield from self._losing_lane(engine)
             yield from self._state(engine)
         yield from self._threats(engine, rift)
 
@@ -116,12 +119,19 @@ class Strategy:
             text = " ".join(filter(None, ["You are", me, ROLE_WORDS.get(engine.role)]))
             text += f", against {rival}." if rival else "."
             shopping = engine._now < 75 and not [i for i in engine.items or [] if i.get("slot") != 6]
-            buy = plans.start_buy(me, engine.role, mode == "swift") if shopping else ""
+            buy = plans.start_buy(
+                me, engine.role, mode == "swift", [_champ(p) for p in self._enemies(engine)]) if shopping else ""
             yield self.tip(f"{text} {buy}".strip(), 1, "intro", 30.0)
         if mine and engine._ready("lane"):
-            yield self.tip(f"Your plan. {plans.lane_plan(me, rival)}", 2, "lane", 25.0)
+            yield self.tip(f"Your plan. {plans.role_plan(me, engine.role, rival)}", 2, "lane", 25.0)
         if theirs and engine._ready("versus"):
             yield self.tip(f"Against {rival}. {theirs['versus']}", 2, "versus", 25.0)
+        if engine.role == "JUNGLE" and engine._ready("gank"):
+            sides = [{p.get("position"): _champ(p) for p in engine.players if (p.get("team") == engine.team) == own}
+                     for own in (True, False)]
+            idea = plans.gank_idea(*sides)
+            if idea:
+                yield self.tip(f"Gank idea. {idea}", 2, "gank", 25.0)
         if engine._ready("strategy"):
             ours = [_champ(p) for p in engine.players if p.get("team") == engine.team]
             text = plans.team_strategy(me, ours, [_champ(p) for p in self._enemies(engine)])
@@ -173,7 +183,8 @@ class Strategy:
             return
         if self.level is not None and self.level < 6 <= level and _champ(engine.mine) not in NO_ULT_AT_SIX:
             engine._pending.append((engine._now, self.tip(
-                "Level six. Your ultimate opens up a kill or a roam.", 3, "six", 15.0)))
+                "Level six. Check which lane is pushed toward your side, because your ultimate can win it."
+                if engine.role == "JUNGLE" else "Level six. Your ultimate opens up a kill or a roam.", 3, "six", 15.0)))
         self.level = level
         return
         yield
@@ -187,12 +198,13 @@ class Strategy:
         if self.low_since is None:
             self.low_since = engine._now
         if engine._now - self.low_since >= 10 and engine._ready("low", 200):
-            yield self.tip("You are still low. Resetting now keeps your lead and your gold safe.",
+            yield self.tip("You are still low. A reset now is safer than another fight.",
                            2, "low", 6.0)
 
     def _threats(self, engine, rift):
-        if engine._now < 420:
+        if engine._now < 200:
             return
+
         def fed(players, limits):
             strong = [p for p in players if _score(p, "kills") >= limits[0]
                       and _score(p, "kills") - _score(p, "deaths") >= limits[1]]
@@ -226,6 +238,35 @@ class Strategy:
                 and not any(gamedata.has_antiheal(_items(p)) for p in team):
             yield self.tip(f"{_champ(healer)} is ahead and heals a lot, and nobody on your team has anti heal. "
                            "It is an option for your next buy.", 2, "antiheal", 12.0)
+
+    def _losing_lane(self, engine):
+        """For junglers: a lane where the same enemy keeps killing the same ally."""
+        if engine.role != "JUNGLE" or not 120 <= engine._now <= 840 or not engine._ready("lane:losing", 240):
+            return
+        people, pairs = self._by_name(engine), Counter()
+        for e in engine.events:
+            if e["EventName"] == "ChampionKill":
+                k, v = (people.get(base_name({"summonerName": e.get(n)})) for n in ("KillerName", "VictimName"))
+                if k and v and k is not engine.mine and v is not engine.mine and v.get("team") == engine.team \
+                        and k.get("team") != engine.team and k.get("position") == v.get("position"):
+                    pairs[_champ(k), _champ(v), plans.LANES.get(v.get("position"), "")] += 1
+        (killer, victim, lane), times = next(iter(pairs.most_common(1)), (("", "", ""), 0))
+        if times >= 2 and lane:
+            yield self.tip(f"{killer} is beating {victim} {lane}. Help there soon, or trade it for something "
+                           "on the other side of the map.", 2, "lane:losing", 12.0)
+
+    def _swing(self, engine):
+        """React as soon as the score gets lopsided instead of waiting for a checkpoint."""
+        if engine._now < 180 or engine.dead:
+            return
+        ours = sum(_score(p, "kills") for p in engine.players if p.get("team") == engine.team)
+        lead = ours - sum(_score(p, "kills") for p in self._enemies(engine))
+        if lead <= -4 and engine._ready("swing:behind", 300):
+            yield self.tip(f"You are {-lead} kills behind, so the plan changes. No even fights: farm, ward your side, "
+                           "and only fight with more people than they have.", 2, "swing:behind", 15.0)
+        elif lead >= 4 and engine._ready("swing:ahead", 420):
+            yield self.tip(f"You are {lead} kills ahead. Use it now on turrets, dragons and their jungle.",
+                           2, "swing:ahead", 15.0)
 
     def _state(self, engine):
         minute = engine._check(STATE_CHECKS)
