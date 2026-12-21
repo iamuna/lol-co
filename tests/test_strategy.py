@@ -28,8 +28,13 @@ def snap(t, champs=None, events=(), dead=False, gold=300, items=(), scores=None,
             "gameData": {"gameMode": mode, "gameTime": float(t), "mapNumber": 11}}
 
 
-def run(times, engine=None, **kw):
+OPENING = ("intro", "lane", "versus", "strategy", "fights", "plan")
+
+
+def run(times, engine=None, opening=False, **kw):
     engine = engine or TipEngine()
+    if not opening:         # leave out the scripted opening to test one situation at a time
+        engine._said.update(dict.fromkeys(OPENING, 0.0))
     return [tip for t in times for tip in engine.update(snap(t, **kw))]
 
 
@@ -39,7 +44,7 @@ def said(tips):
 
 class StrategyTests(unittest.TestCase):
     def test_plan_names_the_enemy_damage(self):
-        self.assertIn("Three of their champions deal mostly magic damage", said(run(range(15, 40))))
+        self.assertIn("Three of their champions deal mostly magic damage", said(run(range(15, 160), opening=True)))
 
     def test_kill_suggests_a_follow_up(self):
         self.assertIn("recall locks in the lead", said(run(range(180, 200), events=[(190, ME, "Red0")], gold=1000)))
@@ -49,6 +54,7 @@ class StrategyTests(unittest.TestCase):
         events = [(250, "Red0", ME), (400, "Red0", ME)]
         text = said(run(range(395, 405), events=events, gold=1300))
         self.assertIn("Mordekaiser has killed you twice", text)
+        self.assertIn("Stay near minions", text)
         self.assertIn("1300 gold to spend", text)
 
     def test_resist_advice_until_an_item_is_bought(self):

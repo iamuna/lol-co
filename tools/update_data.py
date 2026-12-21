@@ -26,6 +26,7 @@ def main():
             continue
         chosen[name] = {"id": int(number), "name": item["name"], "gold": item["gold"]["total"],
                         "tags": sorted(KEEP & set(item["tags"])), "final": not item.get("into"),
+                        "from": [items[i]["name"] for i in item.get("from", []) if i in items],
                         "antiheal": "wounds" in item["description"].lower()}
     data = {"version": version,
             "champions": {c["name"]: {"attack": c["info"]["attack"], "magic": c["info"]["magic"],

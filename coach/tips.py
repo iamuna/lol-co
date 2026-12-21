@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 
 from .live import base_name, me as find_me
+from . import plans
 from .strategy import Strategy
 
 # --------------------------------------------------------------------------------------
@@ -453,6 +454,10 @@ class TipEngine:
             yield Tip(f"{NUMBERS.get(allies, 'Several')} allies are down. "
                       "Playing safe until they return is an option.", 2, "numbers:down", 6.0)
 
+    def _next_buy(self):
+        owned = [str(i.get("displayName") or "") for i in self.items or []]
+        return plans.next_buy(str(self.mine.get("championName") or ""), owned, self.gold)
+
     def _advantage(self, mode):
         """What a numbers advantage could buy, given the clock and the player's own state."""
         health, most = _num(self.stats.get("currentHealth")), _num(self.stats.get("maxHealth"))
@@ -486,7 +491,7 @@ class TipEngine:
         key = f"dead:{_num(self.scores.get('deaths'), 0) or max(deaths, default=0)}"
         if self.gold is not None and self.gold >= DEAD_GOLD and not self._full_build() \
                 and self._ready(key):
-            yield Tip(f"You have about {_hundreds(self.gold)} gold. You can shop while you wait.",
+            yield Tip(f"You have about {_hundreds(self.gold)} gold. {self._next_buy() or 'You can shop while you wait.'}",
                       2, key, min(timer, 10.0))
 
     def _arena_gold(self):
@@ -511,7 +516,7 @@ class TipEngine:
             moment = {"JUNGLE": "after this camp", "UTILITY": "when it is safe"}.get(
                 self.role, "after this wave")
             yield Tip(f"You have about {_hundreds(self.gold)} gold. "
-                      f"A recall {moment} is worth considering.", 3, "recall", 15.0)
+                      f"A recall {moment} is worth considering. {self._next_buy()}".strip(), 3, "recall", 15.0)
 
     @staticmethod
     def _worth(player):

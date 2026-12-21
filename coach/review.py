@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from . import gamedata
+from . import gamedata, plans
 from .recorder import MIN_GAME, load_game
 
 MAX_GAP = 30.0             # samples further apart than this leave a hole in the data
@@ -283,6 +283,8 @@ def facts(game: dict) -> dict:
         "duels": _duels(kills, events, game["opponent"] if lane else "") if timed else None,
         "tempo": _tempo(events, objectives) if rift and events else None,
         "items": last.get("items") if rift else None,
+        "allies": [r.split(":", 1)[1] for r in game["roster"]
+                   if game["team"] and r.startswith(game["team"] + ":")],
         "enemies": [r.split(":", 1)[1] for r in game["roster"]
                     if ":" in r and game["team"] and not r.startswith(game["team"] + ":")],
         "sampled_share": round(_coverage(samples, 0, duration), 2),
@@ -485,6 +487,8 @@ def _check_nemesis(f):
     solo = f", {_words(entry['solo'])} of them one against one" if entry["solo"] >= 2 else ""
     return _finding("deaths", 5 + 1.5 * entry["kills"],
                     f"{name} got the killing blow in {_share(entry['kills'], count)}{solo}.",
+                    f"if you meet {name} again, {plans.lower_first(plans.get(name)['versus']).rstrip('.')}"
+                    if plans.get(name) else
                     "notice early which enemy keeps beating you, and fight them only with an ally "
                     "close by or right after they waste a key ability")
 
@@ -838,6 +842,20 @@ AREAS = (("Fights and deaths", ("same_killer", "early_deaths", "death_chains", "
          ("Vision", ("low_vision",)))
 
 
+def _playbook(f: dict) -> list[str]:
+    """The champion, matchup and team plan for this game."""
+    mine, theirs = plans.get(f["champion"]), plans.get(f["opponent"])
+    if not f["rift"] or not mine:
+        return []
+    out = [f"## Playing {f['champion']}" + (f" against {f['opponent']}" if theirs else ""), "",
+           f"- **Early:** {plans.lane_plan(f['champion'], f['opponent'])}", f"- **Fights:** {mine['fight']}",
+           f"- **Usual first items:** {', then '.join(mine['items'])}"]
+    if theirs:
+        out.append(f"- **To beat {f['opponent']}:** {theirs['versus']}")
+    team = plans.team_strategy(f["champion"], f["allies"], f["enemies"])
+    return out + ([f"- **Team strategy:** {team}"] if team else []) + [""]
+
+
 def _areas(f: dict) -> list[str]:
     """One verdict per side of the game, so the review never hangs on a single habit."""
     results, out = _run_checks(f), []
@@ -878,7 +896,7 @@ def _written(f: dict, plan: dict, trend: dict) -> str:
     out += [f"{i}. {m['text']}" for i, m in enumerate(plan["mistakes"], 1)] or \
         ["Nothing stood out in the recorded data."]
     out += ["", "## Practise next game", "", plan["practice"][0].upper() + plan["practice"][1:] + ".", "",
-            "## Every area", "", *_areas(f), "",
+            *_playbook(f), "## Every area", "", *_areas(f), "",
             "## Numbers", "",
             f"- Kills, deaths, assists: {show(f['kills'])} / {show(f['deaths']['count'])} / {show(f['assists'])}",
             f"- Kill participation: {show(f['kill_participation'], '%')}"]

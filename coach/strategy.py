@@ -5,10 +5,11 @@ champion and item facts. Enemy items and levels are left alone: see TipEngine.op
 """
 from collections import Counter
 
-from . import gamedata
+from . import gamedata, plans
 from .live import base_name
 
-PLAN_UNTIL = 150
+PLAN_UNTIL = 420
+ROLE_WORDS = {"TOP": "top", "JUNGLE": "jungle", "MIDDLE": "mid", "BOTTOM": "bot", "UTILITY": "support"}
 FED_ALLY, FED_ENEMY = (5, 4), (6, 3)        # kills, kills minus deaths
 NO_ULT_AT_SIX = {"Elise", "Jayce", "Karma", "Nidalee", "Udyr"}
 STATE_CHECKS = (8, 13, 18, 24, 30)          # minutes
@@ -75,25 +76,64 @@ class Strategy:
                     engine._said["nemesis"] = engine._now
                     gold = int((engine.gold or 0) // 100 * 100)
                     shop = f" You also have {gold} gold to spend." if gold >= 500 else ""
+                    entry = plans.get(name)
+                    advice = entry["versus"] if entry else \
+                        "Next time, waiting for an ally or for a key ability to miss is an option."
                     out.append((event["EventTime"], self.tip(
-                        f"{name} has killed you {COUNT.get(times, 'many times')}. Next time, waiting for an ally "
-                        f"or for a key ability to miss is an option.{shop}", 2, f"nemesis:{name}:{times}", 14.0)))
+                        f"{name} has killed you {COUNT.get(times, 'many times')}. {advice}{shop}", 2, f"nemesis:{name}:{times}", 14.0)))
         return out
 
     # ------------------------------------------------------------ situations
     def collect(self, engine, mode):
         rift = mode in ("rift", "swift")
+        if rift:
+            yield from self._low_health(engine)
+        yield from self._build(engine)
+        if rift:
+            yield from self._opening(engine, mode)
         yield from self._plan(engine)
         yield from self._items_done(engine)
         if rift:
+            yield from self._fights(engine, mode)
             yield from self._ultimate(engine)
-            yield from self._low_health(engine)
             yield from self._state(engine)
         yield from self._threats(engine, rift)
-        yield from self._build(engine)
 
     def _enemies(self, engine):
         return [p for p in engine.players if p.get("team") != engine.team]
+
+    def _rival(self, engine):
+        found = [p for p in self._enemies(engine) if engine.role and p.get("position") == engine.role]
+        return _champ(found[0]) if len(found) == 1 else ""
+
+    def _opening(self, engine, mode):
+        """Who you are, what to start with, the lane plan, the matchup, then the team strategy."""
+        if engine._now > PLAN_UNTIL:
+            return
+        me, rival = _champ(engine.mine), self._rival(engine)
+        mine, theirs = plans.get(me), plans.get(rival)
+        if engine._now <= 180 and me and engine._ready("intro"):
+            text = " ".join(filter(None, ["You are", me, ROLE_WORDS.get(engine.role)]))
+            text += f", against {rival}." if rival else "."
+            shopping = engine._now < 75 and not [i for i in engine.items or [] if i.get("slot") != 6]
+            buy = plans.start_buy(me, engine.role, mode == "swift") if shopping else ""
+            yield self.tip(f"{text} {buy}".strip(), 1, "intro", 30.0)
+        if mine and engine._ready("lane"):
+            yield self.tip(f"Your plan. {plans.lane_plan(me, rival)}", 2, "lane", 25.0)
+        if theirs and engine._ready("versus"):
+            yield self.tip(f"Against {rival}. {theirs['versus']}", 2, "versus", 25.0)
+        if engine._ready("strategy"):
+            ours = [_champ(p) for p in engine.players if p.get("team") == engine.team]
+            text = plans.team_strategy(me, ours, [_champ(p) for p in self._enemies(engine)])
+            if text:
+                yield self.tip(f"Team strategy. {text}", 2, "strategy", 25.0)
+
+    def _fights(self, engine, mode):
+        """Around the end of lane, how this champion wins fights."""
+        start = 480 if mode == "swift" else 780
+        mine = plans.get(_champ(engine.mine))
+        if mine and start <= engine._now <= start + 420 and engine._ready("fights"):
+            yield self.tip(f"Fights matter more from here. {mine['fight']}", 2, "fights", 25.0)
 
     def _plan(self, engine):
         if not 20 <= engine._now <= PLAN_UNTIL or not engine._ready("plan"):
