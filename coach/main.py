@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 GAMES = ROOT / "games"
 LIVE_URL = "https://127.0.0.1:2999"
 LOST_AFTER = 90.0        # seconds without data before a game with no end event counts as over
+MODEL_TIMEOUT = 300.0    # seconds for the review's model reply, including loading it
 LOCK_PORT = 47631        # held while running, so two coaches never talk over each other
 log = logging.getLogger("coach")
 
@@ -30,10 +31,15 @@ def do_review(path, folder, voice, use_llm=True):
     generate = (lambda *a, **k: None)
     if use_llm:
         ok, why = llm.available()
-        if not ok and llm.ensure_server():
-            ok, why = llm.available()
+        if not ok:
+            ok, why = llm.ensure_server()
         if ok:
-            generate = llm.generate
+            voice.say("Game over. Give me a moment to review it.", priority=1, expires_in=60)
+
+            def generate(*a, **k):
+                # The first load after a restart can take minutes while the model is read from disk.
+                k["timeout"] = max(k.get("timeout", 0), MODEL_TIMEOUT)
+                return llm.generate(*a, **k)
         else:
             log.warning("Local model unavailable (%s), using the plain review", why)
     try:
@@ -41,6 +47,7 @@ def do_review(path, folder, voice, use_llm=True):
     finally:
         if use_llm:
             llm.unload()
+            llm.stop_server()      # only stops a server we started
     out = path.with_suffix(".md")
     out.write_text(result["written"], encoding="utf-8")
     reason = result.get("fallback_reason")
